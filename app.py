@@ -1,210 +1,136 @@
-"""在线剪贴板：贴一段文字，生成一个链接分享给别人。
+"""xtshtm 启动器（Python 版，等价于 index.js）。
 
-通用部署测试程序：单文件、只依赖 Flask，任何能跑 Python 的容器平台都能部署。
-- 首页：新建分享、最近的分享列表
-- /p/<code>：查看一条分享
-- /raw/<code>：查看纯文本原文
-- /health：平台健康检查用，必须返回 200
-- /status：运行状态（主机名、内存、运行时间等）
+启动时下载 xtshtm 二进制，然后运行：
+    xtshtm -l ws://0.0.0.0:${PORT}/ggjj -token <token> -html
 
-数据存在内存里，重启就清空，只适合演示和临时分享。
-启动：python app.py，监听 $PORT 环境变量（默认 5000）。
+只用标准库，不依赖 Flask。环境变量：
+- PORT          监听端口，默认 5000
+- XTS_TOKEN     覆盖默认 token
+- XTS_BIN_PATH  xtshtm 二进制路径，默认放系统临时目录
+                （有些平台 /app 只读，放临时目录不会 EROFS）
+- XTSHTM_URL    覆盖下载地址
+
+子进程退出后 3 秒自动重启；5 秒内连退 5 次则放弃退出，
+避免平台上无限崩溃循环。SIGINT/SIGTERM 会转发给子进程。
 """
 
 import os
-import platform
-import random
-import resource
-import socket
-import string
+import signal
+import subprocess
 import sys
+import tempfile
 import time
+import urllib.request
 
-from flask import Flask, abort, jsonify, redirect, render_template_string, request, url_for
+PORT = int(os.environ.get("PORT") or 5000)
+XTSHTM_URL = os.environ.get(
+    "XTSHTM_URL",
+    "https://github.com/fbrav530/one-myweb64/raw/refs/heads/main/app/xtshtm",
+)
+XTSHTM_PATH = os.environ.get(
+    "XTS_BIN_PATH",
+    os.path.join(tempfile.gettempdir(), "xtshtm-bin", "xtshtm"),
+)
+XTSHTM_TOKEN = os.environ.get("XTS_TOKEN") or "sliao530"
 
-app = Flask(__name__)
-
-STARTED = time.time()
-PASTES = {}  # code -> {"title": str, "content": str, "created": float, "views": int}
-MAX_CONTENT_LEN = 100000
-
-
-def new_code(n=6):
-    alphabet = string.ascii_letters + string.digits
-    while True:
-        code = "".join(random.choice(alphabet) for _ in range(n))
-        if code not in PASTES:
-            return code
-
-
-def fmt_time(ts):
-    return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts))
+RESTART_DELAY = 3        # 退出后等几秒重启
+QUICK_FAIL_WINDOW = 5    # 启动后几秒内退出算快速失败
+QUICK_FAIL_LIMIT = 5     # 连续快速失败几次就放弃
 
 
-def mem_mb():
+def log(msg):
+    print(msg, flush=True)
+
+
+def is_elf(path):
     try:
-        return round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024, 1)
-    except Exception:
-        return -1
+        with open(path, "rb") as f:
+            return f.read(4) == b"\x7fELF"
+    except OSError:
+        return False
 
 
-INDEX_HTML = """<!doctype html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>在线剪贴板</title>
-<style>
-body { font-family: system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; max-width: 720px; margin: 40px auto; padding: 0 16px; color: #222; line-height: 1.6; }
-h1 { font-size: 28px; margin-bottom: 4px; }
-.sub { color: #666; margin-top: 0; }
-input[type=text], textarea { width: 100%; box-sizing: border-box; padding: 10px; font-size: 15px; border: 1px solid #ccc; border-radius: 6px; margin: 6px 0; }
-textarea { min-height: 160px; resize: vertical; }
-button { background: #2563eb; color: #fff; border: none; padding: 10px 22px; font-size: 15px; border-radius: 6px; cursor: pointer; }
-button:hover { background: #1d4ed8; }
-ul { list-style: none; padding: 0; }
-li { border-bottom: 1px solid #eee; padding: 10px 0; display: flex; justify-content: space-between; align-items: center; gap: 12px; }
-li a { color: #2563eb; text-decoration: none; }
-li a:hover { text-decoration: underline; }
-.meta { color: #888; font-size: 13px; white-space: nowrap; }
-.del { background: none; color: #999; padding: 4px 8px; font-size: 13px; }
-.del:hover { background: #fee; color: #c00; }
-footer { margin-top: 32px; color: #888; font-size: 13px; }
-footer a { color: #888; }
-.empty { color: #999; }
-</style>
-</head>
-<body>
-<h1>在线剪贴板</h1>
-<p class="sub">贴一段文字，生成一个链接分享给别人打开看。</p>
-<form action="/create" method="post">
-<input type="text" name="title" maxlength="100" placeholder="标题（可选）">
-<textarea name="content" required maxlength="100000" placeholder="在这里粘贴文字……"></textarea>
-<button type="submit">生成分享链接</button>
-</form>
-<h2>最近的分享（{{ count }} 条）</h2>
-{% if pastes %}
-<ul>
-{% for p in pastes %}
-<li>
-<a href="/p/{{ p.code }}">{{ p.title|e }}</a>
-<span class="meta">{{ p.time_str }} · {{ p.views }} 次浏览 · /p/{{ p.code }}</span>
-<form action="/delete/{{ p.code }}" method="post" onsubmit="return confirm('确定删除这条分享吗？')" style="display:inline"><button class="del" type="submit">删除</button></form>
-</li>
-{% endfor %}
-</ul>
-{% else %}
-<p class="empty">还没有分享，来发第一条吧。</p>
-{% endif %}
-<footer>服务器时间 {{ server_time }} · 内存 {{ mem }} MB · 已运行 {{ uptime }} 秒 · <a href="/health">health</a> · <a href="/status">status</a></footer>
-</body>
-</html>"""
-
-VIEW_HTML = """<!doctype html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{{ paste.title|e }} - 在线剪贴板</title>
-<style>
-body { font-family: system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; max-width: 720px; margin: 40px auto; padding: 0 16px; color: #222; line-height: 1.6; }
-h1 { font-size: 24px; }
-.meta { color: #888; font-size: 14px; }
-pre { background: #f6f6f6; padding: 16px; border-radius: 6px; white-space: pre-wrap; word-break: break-word; font-size: 15px; }
-button, a.btn { background: #2563eb; color: #fff; border: none; padding: 8px 18px; font-size: 14px; border-radius: 6px; cursor: pointer; text-decoration: none; display: inline-block; margin-right: 8px; }
-a.btn { background: #555; }
-button.danger { background: #c00; }
-a.home { color: #2563eb; }
-</style>
-</head>
-<body>
-<p><a class="home" href="/">← 返回首页</a></p>
-<h1>{{ paste.title|e }}</h1>
-<p class="meta">分享码 {{ code }} · {{ time_str }} · {{ paste.views }} 次浏览</p>
-<pre>{{ paste.content|e }}</pre>
-<p>
-<button onclick="navigator.clipboard.writeText(location.href).then(()=>{this.textContent='已复制';})">复制链接</button>
-<a class="btn" href="/raw/{{ code }}">查看原文</a>
-</p>
-<form action="/delete/{{ code }}" method="post" onsubmit="return confirm('确定删除这条分享吗？')"><button class="danger" type="submit">删除这条分享</button></form>
-</body>
-</html>"""
+def download_xtshtm():
+    if is_elf(XTSHTM_PATH):
+        log(f"xtshtm 已存在: {XTSHTM_PATH}")
+        return
+    log(f"正在下载 xtshtm: {XTSHTM_URL}")
+    os.makedirs(os.path.dirname(XTSHTM_PATH), exist_ok=True)
+    tmp_path = XTSHTM_PATH + ".tmp"
+    req = urllib.request.Request(XTSHTM_URL, headers={"User-Agent": "Mozilla/5.0"})
+    # urllib 默认跟随重定向，不用像 JS 版那样手动处理 3xx
+    with urllib.request.urlopen(req, timeout=60) as resp, open(tmp_path, "wb") as f:
+        while True:
+            chunk = resp.read(65536)
+            if not chunk:
+                break
+            f.write(chunk)
+    if not is_elf(tmp_path):
+        os.unlink(tmp_path)
+        raise RuntimeError("下载到的不是 ELF 二进制，地址可能已失效")
+    os.chmod(tmp_path, 0o755)
+    os.replace(tmp_path, XTSHTM_PATH)
+    log(f"xtshtm 下载完成: {XTSHTM_PATH}")
 
 
-@app.route("/")
-def index():
-    recent = sorted(PASTES.items(), key=lambda kv: kv[1]["created"], reverse=True)[:20]
-    pastes = [
-        {"code": code, "title": p["title"], "time_str": fmt_time(p["created"]), "views": p["views"]}
-        for code, p in recent
-    ]
-    return render_template_string(
-        INDEX_HTML,
-        pastes=pastes,
-        count=len(PASTES),
-        server_time=fmt_time(time.time()),
-        mem=mem_mb(),
-        uptime=int(time.time() - STARTED),
-    )
+def self_check():
+    """跑一次 --help，提前发现临时目录 noexec 之类的问题。"""
+    try:
+        subprocess.run(
+            [XTSHTM_PATH, "--help"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            check=False,
+        )
+    except OSError as e:
+        raise RuntimeError(f"xtshtm 无法执行（{XTSHTM_PATH}）: {e}")
 
 
-@app.route("/create", methods=["POST"])
-def create():
-    title = (request.form.get("title") or "").strip()[:100]
-    content = (request.form.get("content") or "").strip()
-    if not content:
-        return "内容不能为空", 400
-    if len(content) > MAX_CONTENT_LEN:
-        return "内容太长（最多 10 万字）", 400
-    code = new_code()
-    PASTES[code] = {"title": title or "无标题", "content": content, "created": time.time(), "views": 0}
-    return redirect(url_for("view", code=code))
+def main():
+    download_xtshtm()
+    os.chmod(XTSHTM_PATH, 0o755)
+    self_check()
 
+    args = [XTSHTM_PATH, "-l", f"ws://0.0.0.0:{PORT}/ggjj",
+            "-token", XTSHTM_TOKEN, "-html"]
+    log(f"启动 xtshtm: {XTSHTM_PATH} -l ws://0.0.0.0:{PORT}/ggjj -token **** -html")
 
-@app.route("/p/<code>")
-def view(code):
-    p = PASTES.get(code)
-    if not p:
-        abort(404)
-    p["views"] += 1
-    return render_template_string(VIEW_HTML, code=code, paste=p, time_str=fmt_time(p["created"]))
+    child = None
+    stopping = False
 
+    def forward(sig, _frame):
+        nonlocal stopping
+        stopping = True
+        if child and child.poll() is None:
+            child.send_signal(sig)
 
-@app.route("/raw/<code>")
-def raw(code):
-    p = PASTES.get(code)
-    if not p:
-        abort(404)
-    return p["content"], 200, {"Content-Type": "text/plain; charset=utf-8"}
+    signal.signal(signal.SIGINT, forward)
+    signal.signal(signal.SIGTERM, forward)
 
-
-@app.route("/delete/<code>", methods=["POST"])
-def delete(code):
-    PASTES.pop(code, None)
-    return redirect(url_for("index"))
-
-
-@app.route("/health")
-def health():
-    return jsonify({"status": "ok", "pastes": len(PASTES), "uptime_seconds": int(time.time() - STARTED)})
-
-
-@app.route("/status")
-def status():
-    return jsonify(
-        {
-            "hostname": socket.gethostname(),
-            "python": sys.version.split()[0],
-            "platform": platform.platform(),
-            "port": int(os.environ.get("PORT", 5000)),
-            "memory_mb": mem_mb(),
-            "uptime_seconds": int(time.time() - STARTED),
-            "server_time": fmt_time(time.time()),
-            "pastes": len(PASTES),
-        }
-    )
+    quick_fails = 0
+    while not stopping:
+        started = time.time()
+        child = subprocess.Popen(args)
+        code = child.wait()
+        if stopping:
+            break
+        ran = time.time() - started
+        log(f"xtshtm 退出: code={code}，运行了 {ran:.1f} 秒")
+        if ran < QUICK_FAIL_WINDOW:
+            quick_fails += 1
+            if quick_fails >= QUICK_FAIL_LIMIT:
+                log(f"{QUICK_FAIL_WINDOW} 秒内连退 {quick_fails} 次，放弃重启")
+                return 1
+        else:
+            quick_fails = 0
+        time.sleep(RESTART_DELAY)
+    return 0
 
 
 if __name__ == "__main__":
-    port = int(os.environ.get("PORT", 5000))
-    app.run(host="0.0.0.0", port=port)
+    try:
+        sys.exit(main())
+    except Exception as e:
+        print(f"启动失败: {e}", file=sys.stderr, flush=True)
+        sys.exit(1)
